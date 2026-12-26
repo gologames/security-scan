@@ -46,9 +46,12 @@ jobs:
           args=(server --disable traefik --disable servicelb)
           if [[ "$DB" == etcd ]]; then args+=(--cluster-init); fi
           sudo systemd-run --unit=k3s.service --property=Delegate=yes --property=KillMode=process /usr/local/bin/k3s "${args[@]}"
-          timeout 150 bash -c 'until sudo k3s kubectl get --raw=/readyz 2>/dev/null; do sleep 3; done'
+          timeout 150 bash -c 'until sudo k3s kubectl get --raw=/readyz >/dev/null 2>&1; do sleep 3; done'
+          timeout 90 bash -c 'until sudo k3s kubectl get nodes -o name | grep "^node/"; do sleep 2; done'
           sudo k3s kubectl wait --for=condition=Ready node --all --timeout=120s
+          sudo k3s kubectl -n kube-system wait --for=create deployment/coredns --timeout=120s
           sudo k3s kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+          sudo test -L /run/systemd/units/invocation:k3s.service && echo "K3s invocation link present" || echo "No invocation link"
           if [[ "$DB" == sqlite ]]; then
             sudo test -f /var/lib/rancher/k3s/server/db/state.db
           else
