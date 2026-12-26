@@ -9,6 +9,35 @@ mkdir -p results
 k() { sudo k3s kubectl -n "$ns" "$@"; }
 run() { k exec "$pod" -c rancher-compliance -- "$@"; }
 
+progress() {
+  k get pods
+  local log="$RUNNER_TEMP/scan-$tag.log"
+  if grep -q '^+ kb-summarizer ' "$log"; then
+    echo "Stage: aggregating checks"
+  elif grep -q '^+ tar ' "$log"; then
+    echo "Stage: unpacking results"
+  elif grep -q '^+ sonobuoy aggregator' "$log"; then
+    echo "Stage: Sonobuoy"
+  else
+    echo "Stage: starting runner"
+  fi
+  grep -Eio 'connection refused|no such host|no route to host|permission denied|not found|forbidden|[[:alpha:]]+ timeout|no such file or directory|failed to [a-z]+ [a-z]+|x509: [a-z ]+' "$log" | sort | uniq -c || true
+  local worker container
+  worker=$(k get pod -l sonobuoy-component=plugin -o name | sed -n '1p')
+  if [[ -n "$worker" ]]; then
+    k get "$worker" -o json | jq -c '[.status.containerStatuses[]? | {name,ready,reason:(.state.waiting.reason // .state.terminated.reason)}]'
+    echo "Collected files ($tag, $DB):"
+    k exec "$worker" -c rancher-kube-bench -- ls -1 /tmp/results/ || true
+    for container in $(k get "$worker" -o jsonpath='{.spec.containers[*].name}'); do
+      echo "Worker diagnostics: $container"
+      k logs "$worker" -c "$container" --tail=80 2>/dev/null |
+        grep -Eio 'connection refused|no such host|no route to host|permission denied|not found|forbidden|[[:alpha:]]+ timeout|no such file or directory|failed to [a-z]+ [a-z]+|x509: [a-z ]+|waiting for [a-z ]+|upload(ed|ing) results|timed out|context deadline exceeded|network is unreachable' |
+        sort | uniq -c || true
+    done
+    k logs "$worker" -c rancher-kube-bench 2>/dev/null | grep -Eo 'Using OVERRIDE_BENCHMARK_VERSION=[[:alnum:].-]+|controlFile: [a-zA-Z0-9./_-]+|\+ tar -czf [^ ]+|\+ handle_error' | tail -4 || true
+  fi
+}
+
 summary() {
   run cat "$root/output/$1.json" | jq -e '{
     total: .t, pass: .p, fail: .f, skip: .s, warn: .w, na: .na,
@@ -30,13 +59,20 @@ for tag in before after; do
   k wait --for=condition=Ready pod/"$pod" --timeout=90s
   echo "Starting $tag on $DB"
   run run.sh > "$RUNNER_TEMP/scan-$tag.log" 2>&1 &
+  runner=$!
   for ((i=0; i<120; i++)); do
     status=$(k get pod "$pod" -o json | jq -r '.metadata.annotations["field.cattle.io/sonobuoyDone"] // ""')
     [[ -z "$status" ]] || break
+    if ! kill -0 "$runner" 2>/dev/null; then
+      echo "::error::run.sh exited without signalling completion"
+      progress
+      exit 1
+    fi
+    if (( i % 10 == 3 )); then progress; fi
     sleep 3
   done
   if [[ "${status:-}" != true ]]; then
-    k get pods
+    progress
     echo "::error::Scan $tag did not complete successfully"
     exit 1
   fi
