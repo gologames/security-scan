@@ -1,0 +1,72 @@
+#!/bin/bash
+set -euo pipefail
+
+pod=security-scan-runner-scan-test
+profile=k3s-cis-2.0
+root=/tmp/kb-summarizer
+input=$root/input/plugins/rancher-kube-bench/results
+mkdir -p results
+k() { sudo k3s kubectl -n "$ns" "$@"; }
+run() { k exec "$pod" -c rancher-compliance -- "$@"; }
+
+summary() {
+  run cat "$root/output/$1.json" | jq -e '{
+    total: .t, pass: .p, fail: .f, skip: .s, warn: .w, na: .na,
+    etcdNodes: ((.n.e // []) | length),
+    checks: [.o[] | select(.id == "2") | .o[] | {id,s}] | sort_by(.id)
+  }' > "results/$tag-$1.json"
+  jq -c . "results/$tag-$1.json"
+  jq -e '.total == (.pass+.fail+.skip+.warn+.na) and
+    ([.checks[].id] == ["2.1","2.2","2.3","2.4","2.5","2.6","2.7"])' "results/$tag-$1.json" >/dev/null
+}
+
+for tag in before after; do
+  ns="scan-$tag"
+  export IMAGE="docker.io/local/security-scan:$tag"
+  envsubst "\$IMAGE" < "$tag/tests/deploy.yaml" |
+    sed -e "s/rancher-compliance-system/$ns/g" -e "s/rc-scan/rc-scan-$tag/g" \
+        -e "s/test-1/$profile/g" -e 's/imagePullPolicy: Always/imagePullPolicy: Never/g' |
+    sudo k3s kubectl apply -f -
+  k wait --for=condition=Ready pod/"$pod" --timeout=90s
+  echo "Starting $tag on $DB"
+  run run.sh > "$RUNNER_TEMP/scan-$tag.log" 2>&1 &
+  for ((i=0; i<120; i++)); do
+    status=$(k get pod "$pod" -o json | jq -r '.metadata.annotations["field.cattle.io/sonobuoyDone"] // ""')
+    [[ -z "$status" ]] || break
+    sleep 3
+  done
+  if [[ "${status:-}" != true ]]; then
+    k get pods
+    echo "::error::Scan $tag did not complete successfully"
+    exit 1
+  fi
+  summary output
+  run find "$input" -name master.json -size +0c | grep master.json >/dev/null
+  run find "$input" -name target-facts.json > "$RUNNER_TEMP/facts-$tag"
+  if [[ "$tag" == after && "$DB" == sqlite ]]; then
+    test "$(wc -l < "$RUNNER_TEMP/facts-$tag")" -eq 1
+    run cat "$(cat "$RUNNER_TEMP/facts-$tag")" | jq -e '.embedded_etcd == false'
+  else
+    test ! -s "$RUNNER_TEMP/facts-$tag"
+  fi
+  if [[ "$DB" == sqlite ]]; then
+    k exec -i "$pod" -c rancher-compliance -- sh -c 'cat > /tmp/skip.json' \
+      <<< '{"skip":{"k3s-cis-2.0":["2.1","2.2","2.3","2.4","2.5","2.6","2.7"]}}'
+    run kb-summarizer --benchmark-version "$profile" --controls-dir /etc/kube-bench/cfg \
+      --input-dir "$input" --output-dir "$root/output" --output-filename skipped.json \
+      --user-skip-config-file /tmp/skip.json > "$RUNNER_TEMP/skip-$tag.log" 2>&1
+    summary skipped
+  fi
+done
+
+if [[ "$DB" == sqlite ]]; then
+  jq -es 'all(.[]; .etcdNodes == 0) and
+    all(.[0,1].checks[]; .s=="M") and all(.[2].checks[]; .s=="N") and all(.[3].checks[]; .s=="S") and
+    .[0].fail == (.[2].fail+7) and .[1].fail == (.[3].fail+7) and
+    .[2].na == (.[0].na+7) and .[3].skip == (.[1].skip+7)' \
+    results/{before,after}-{output,skipped}.json
+else
+  jq -es 'all(.[]; .etcdNodes == 1) and .[0].checks == .[1].checks and
+    all(.[1].checks[]; .s == "P" or .s == "W" or .s == "F")' results/{before,after}-output.json
+fi
+echo "Verified $DB: all seven etcd controls" >> "$GITHUB_STEP_SUMMARY"

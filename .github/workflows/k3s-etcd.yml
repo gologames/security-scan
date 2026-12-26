@@ -1,0 +1,67 @@
+name: K3s etcd comparison
+
+on:
+  push:
+    branches: [test-k3s-etcd-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'gologames/security-scan'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        datastore: [sqlite, etcd]
+    env:
+      DB: ${{ matrix.datastore }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8ea6c81f5ee488573edde5cd4ec9db9e074ea140
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6a0efecc0a2e372b31dfdec61c6bf1de256fcf30
+          path: after
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Build both scanner images
+        run: |
+          for tag in before after; do
+            make -C "$tag" build-image IMAGE="docker.io/local/security-scan:$tag"
+          done
+      - name: Start K3s under systemd
+        run: |
+          curl -fsSL --retry 3 'https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1/k3s' -o k3s
+          echo 'ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107  k3s' | sha256sum -c -
+          sudo install -m 755 k3s /usr/local/bin/k3s
+          args=(server --disable traefik --disable servicelb)
+          if [[ "$DB" == etcd ]]; then args+=(--cluster-init); fi
+          sudo systemd-run --unit=k3s.service --property=Delegate=yes --property=KillMode=process /usr/local/bin/k3s "${args[@]}"
+          timeout 150 bash -c 'until sudo k3s kubectl get --raw=/readyz 2>/dev/null; do sleep 3; done'
+          sudo k3s kubectl wait --for=condition=Ready node --all --timeout=120s
+          sudo k3s kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+          if [[ "$DB" == sqlite ]]; then
+            sudo test -f /var/lib/rancher/k3s/server/db/state.db
+          else
+            sudo test -d /var/lib/rancher/k3s/server/db/etcd/member
+          fi
+          docker save docker.io/local/security-scan:before docker.io/local/security-scan:after | sudo k3s ctr images import -
+      - name: Compare CIS 2.0 reports
+        run: bash hack/k3s-etcd-comparison
+      - name: Save sanitized results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cis-${{ matrix.datastore }}
+          path: results/*.json
+          if-no-files-found: ignore
+          retention-days: 7

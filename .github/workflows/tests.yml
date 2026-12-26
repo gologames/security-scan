@@ -2,6 +2,7 @@ name: Tests
 
 on:
   push:
+    branches-ignore: [test-k3s-etcd-checks]
   pull_request:
 
 permissions:
